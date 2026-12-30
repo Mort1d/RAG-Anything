@@ -121,6 +121,47 @@ def test_tiff_with_damaged_next_frame_offset_keeps_its_page(tmp_path, mineru_pag
     _assert_shades(mineru_pages[0], [40])
 
 
+def test_damaged_later_page_is_reported(tmp_path, mineru_pages):
+    path = _save_tiff(tmp_path / "scan.tif", [_page(s) for s in (40, 120, 200)])
+    with Image.open(path) as img:
+        img.seek(1)
+        strip_offset = img.tag_v2[273][0]
+    data = path.read_bytes()
+    # Point the second page's pixels past the end of the file.
+    broken = data.replace(
+        struct.pack("<HHII", 273, 4, 1, strip_offset),
+        struct.pack("<HHII", 273, 4, 1, len(data) + 10**6),
+    )
+    assert broken != data
+    path.write_bytes(broken)
+
+    with pytest.raises(RuntimeError, match="page 2 cannot be read"):
+        MineruParser().parse_image(path, output_dir=tmp_path / "out")
+    assert mineru_pages == []
+
+
+def test_long_scan_keeps_page_order(tmp_path, mineru_pages):
+    shades = [10 * n for n in range(1, 20)]
+    path = _save_tiff(tmp_path / "scan.tif", [_page(s) for s in shades])
+
+    MineruParser().parse_image(path, output_dir=tmp_path / "out")
+
+    _assert_shades(mineru_pages[0], shades)
+
+
+def test_paddleocr_gets_a_tiff_pillow_cannot_open(tmp_path, monkeypatch):
+    class FakeOCR:
+        def ocr(self, input_data, cls=True):
+            return [f"read {input_data[-8:]}"]
+
+    parser = PaddleOCRParser()
+    monkeypatch.setattr(parser, "_get_ocr", lambda lang=None: FakeOCR())
+    path = tmp_path / "scan.tif"
+    path.write_bytes(b"II*\x00not readable by Pillow")
+
+    assert [item["text"] for item in parser.parse_image(path)] == ["read scan.tif"]
+
+
 def test_paddleocr_reads_every_page_with_its_page_index(tmp_path, monkeypatch):
     class FakeOCR:
         def ocr(self, input_data, cls=True):

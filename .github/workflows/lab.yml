@@ -72,5 +72,6 @@ jobs:
           pip install --no-deps -e .
         env: {SPEC: '${{ matrix.paddle }}'}
       - run: set -o pipefail; python lab/e2e_paddle.py 2>&1 | tee out.txt
+        env: {PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT: 'False', FLAGS_use_mkldnn: '0'}
       - if: always()
         run: tail -40 out.txt; grep RESULT out.txt
