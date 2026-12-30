@@ -1169,10 +1169,21 @@ class Parser:
         return pages or [0]
 
     @staticmethod
-    def _load_tiff_page(img: "Image.Image", frame: int, number: int) -> None:
+    def _seek_tiff_page(img: "Image.Image", frame: int) -> None:
+        """Select a TIFF frame without the palette of the previous one.
+
+        Before 13.0, Pillow keeps the last palette on frames that have none,
+        which recolours grayscale pages and makes other modes fail to load.
+        """
+        img.seek(frame)
+        if img.mode not in ("P", "PA"):
+            img.palette = None
+
+    @classmethod
+    def _load_tiff_page(cls, img: "Image.Image", frame: int, number: int) -> None:
         """Load one page of a TIFF, naming the page if its data is damaged."""
         try:
-            img.seek(frame)
+            cls._seek_tiff_page(img, frame)
             img.load()
         except Exception as e:
             raise RuntimeError(f"page {number} cannot be read: {e}") from e
@@ -1533,6 +1544,9 @@ class MineruParser(Parser):
                 quality=95,
                 subsampling=0,
             )
+            # Pillow leaves the batch in a reference cycle; free it now.
+            for page in batch:
+                page.close()
 
     @classmethod
     def _is_mineru_unsafe_windows_path(cls, path: Union[str, Path]) -> bool:
@@ -2380,7 +2394,8 @@ class MineruParser(Parser):
                                 img, pages, temp_converted_file
                             )
                         else:
-                            img.seek(pages[0])
+                            if img.format == "TIFF":
+                                self._seek_tiff_page(img, pages[0])
                             img = self._prepare_image_for_mineru(img)
 
                             # Save as PNG
