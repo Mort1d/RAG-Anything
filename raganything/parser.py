@@ -1130,6 +1130,37 @@ class Parser:
             return looks_like_image(handle.read(SIGNATURE_BYTES))
 
     @classmethod
+    def _tiff_page_frames(cls, img: "Image.Image") -> List[int]:
+        """Return the frames of an open image that hold document pages.
+
+        Scanners and fax servers store one page per TIFF frame. Frames marked
+        as a reduced-resolution copy or a transparency mask of another frame
+        are not pages, nor are the frames of other formats (animated GIF/WebP).
+        """
+        if img.format != "TIFF":
+            return [0]
+        pages: List[int] = []
+        frame = 0
+        while True:
+            try:
+                img.seek(frame)
+            except EOFError:
+                break
+            except Exception as e:
+                # Pillow raises various errors for a damaged frame directory.
+                # Keep the readable pages, e.g. of a single-page scan whose
+                # last "next frame" offset is garbage.
+                cls.logger.warning(f"Could not read TIFF frame {frame + 1}: {e}")
+                break
+            # NewSubfileType (254) is a bit field: 1 = reduced resolution,
+            # 4 = transparency mask. The older SubfileType (255) uses 2 for
+            # reduced resolution.
+            if not (img.tag_v2.get(254, 0) & 0b101 or img.tag_v2.get(255) == 2):
+                pages.append(frame)
+            frame += 1
+        return pages or [0]
+
+    @classmethod
     def _text_to_content_blocks(
         cls,
         text_content: str,
@@ -2233,7 +2264,8 @@ class MineruParser(Parser):
         Parse image document using MinerU 2.0
 
         Note: MinerU 2.0 natively supports .png, .jpeg, .jpg formats.
-        Other formats (.bmp, .tiff, .tif, etc.) will be automatically converted to .png.
+        Other formats (.bmp, .tiff, .tif, etc.) will be automatically converted to .png,
+        or to one PDF for a TIFF with several pages.
 
         Args:
             image_path: Path to the image file
@@ -2279,9 +2311,7 @@ class MineruParser(Parser):
 
             # If format is not natively supported by MinerU, convert it
             if ext not in mineru_supported_formats:
-                self.logger.info(
-                    f"Converting {ext} image to PNG for MinerU compatibility..."
-                )
+                self.logger.info(f"Converting {ext} image for MinerU compatibility...")
 
                 try:
                     from PIL import Image
@@ -2298,12 +2328,34 @@ class MineruParser(Parser):
                 try:
                     # Open and convert image
                     with Image.open(image_path) as img:
-                        img = self._prepare_image_for_mineru(img)
+                        pages = self._tiff_page_frames(img)
+                        if len(pages) > 1:
+                            # MinerU reads only the first frame of an image.
+                            # Write page by page to keep one page in memory,
+                            # with the settings MinerU uses to turn an image
+                            # into a PDF.
+                            temp_converted_file = temp_converted_file.with_suffix(
+                                ".pdf"
+                            )
+                            for index, frame in enumerate(pages):
+                                img.seek(frame)
+                                self._prepare_image_for_mineru(img).save(
+                                    temp_converted_file,
+                                    "PDF",
+                                    append=index > 0,
+                                    resolution=200,
+                                    quality=95,
+                                    subsampling=0,
+                                )
+                        else:
+                            img.seek(pages[0])
+                            img = self._prepare_image_for_mineru(img)
 
-                        # Save as PNG
-                        img.save(temp_converted_file, "PNG", optimize=True)
+                            # Save as PNG
+                            img.save(temp_converted_file, "PNG", optimize=True)
                         self.logger.info(
-                            f"Successfully converted {image_path.name} to PNG ({temp_converted_file.stat().st_size / 1024:.1f} KB)"
+                            f"Successfully converted {image_path.name} to {temp_converted_file.suffix[1:].upper()} "
+                            f"({len(pages)} page(s), {temp_converted_file.stat().st_size / 1024:.1f} KB)"
                         )
 
                         actual_image_path = temp_converted_file
@@ -3513,6 +3565,31 @@ class PaddleOCRParser(Parser):
 
         cls_enabled = kwargs.get("cls", True)
         page_idx = int(kwargs.get("page_idx", 0))
+        if ext in (".tif", ".tiff"):
+            from PIL import Image
+
+            with Image.open(image_path) as img:
+                pages = self._tiff_page_frames(img)
+                if len(pages) > 1:
+                    # OCR page by page, as for PDFs, so that every page is read
+                    # and each line keeps its page number.
+                    content_list = []
+                    for index, frame in enumerate(pages):
+                        img.seek(frame)
+                        for text in self._ocr_rendered_page(
+                            MineruParser._prepare_image_for_mineru(img),
+                            lang=lang,
+                            cls_enabled=cls_enabled,
+                        ):
+                            content_list.append(
+                                {
+                                    "type": "text",
+                                    "text": text,
+                                    "page_idx": page_idx + index,
+                                }
+                            )
+                    return content_list
+
         text_lines = self._ocr_input(
             str(image_path), lang=lang, cls_enabled=cls_enabled
         )
