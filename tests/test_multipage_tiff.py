@@ -11,19 +11,27 @@ from raganything.parser import MineruParser, PaddleOCRParser  # noqa: E402
 
 NEW_SUBFILE_TYPE = 254
 SUBFILE_TYPE = 255
+STRIP_OFFSETS = 273
 
 
 def _page(shade, size=(200, 100), mode="L"):
     return Image.new("L", size, shade).convert(mode)
 
 
-def _save_tiff(path, frames, tags=None):
-    """Write frames as one TIFF; tags maps a frame index to its extra tags."""
-    infos = [(tags or {}).get(index, {}) for index in range(len(frames))]
-    for frame, info in zip(frames[1:], infos[1:]):
-        frame.encoderinfo = {"tiffinfo": info}
-    frames[0].save(path, save_all=True, append_images=frames[1:], tiffinfo=infos[0])
+def _save_tiff(path, frames, **options):
+    frames[0].save(path, save_all=True, append_images=frames[1:], **options)
     return path
+
+
+def _replace_entry(path, tag, tag_type, old, new, frame):
+    """Change a one-value tag in the directory of one frame."""
+    parts = path.read_bytes().split(struct.pack("<HHII", tag, tag_type, 1, old))
+    assert len(parts) > frame + 1
+    entry = struct.pack("<HHII", tag, tag_type, 1, old)
+    changed = struct.pack("<HHII", tag, tag_type, 1, new)
+    path.write_bytes(
+        entry.join(parts[: frame + 1]) + changed + entry.join(parts[frame + 1 :])
+    )
 
 
 @pytest.fixture
@@ -78,20 +86,20 @@ def test_mineru_single_page_tiff_is_still_converted_to_png(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "tags",
+    "tag, tag_type, page, extra",
     [
-        {NEW_SUBFILE_TYPE: 1},  # reduced-resolution copy
-        {NEW_SUBFILE_TYPE: 3},  # reduced-resolution copy of one page
-        {NEW_SUBFILE_TYPE: 4},  # transparency mask
-        {SUBFILE_TYPE: 2},  # reduced-resolution copy, older tag
+        (NEW_SUBFILE_TYPE, 4, 2, 1),  # reduced-resolution copy
+        (NEW_SUBFILE_TYPE, 4, 2, 3),  # reduced-resolution copy of one page
+        (NEW_SUBFILE_TYPE, 4, 2, 4),  # transparency mask
+        (SUBFILE_TYPE, 3, 3, 2),  # reduced-resolution copy, older tag
     ],
 )
-def test_previews_and_masks_are_not_pages(tmp_path, mineru_pages, tags):
-    path = _save_tiff(
-        tmp_path / "scan.tif",
-        [_page(40), _page(90, (50, 25)), _page(200)],
-        tags={0: {NEW_SUBFILE_TYPE: 2}, 1: tags, 2: {NEW_SUBFILE_TYPE: 2}},
-    )
+def test_previews_and_masks_are_not_pages(
+    tmp_path, mineru_pages, tag, tag_type, page, extra
+):
+    frames = [_page(40), _page(90, (50, 25)), _page(200)]
+    path = _save_tiff(tmp_path / "scan.tif", frames, tiffinfo={tag: page})
+    _replace_entry(path, tag, tag_type, page, extra, frame=1)
 
     MineruParser().parse_image(path, output_dir=tmp_path / "out")
 
@@ -125,15 +133,9 @@ def test_damaged_later_page_is_reported(tmp_path, mineru_pages):
     path = _save_tiff(tmp_path / "scan.tif", [_page(s) for s in (40, 120, 200)])
     with Image.open(path) as img:
         img.seek(1)
-        strip_offset = img.tag_v2[273][0]
-    data = path.read_bytes()
+        strip_offset = img.tag_v2[STRIP_OFFSETS][0]
     # Point the second page's pixels past the end of the file.
-    broken = data.replace(
-        struct.pack("<HHII", 273, 4, 1, strip_offset),
-        struct.pack("<HHII", 273, 4, 1, len(data) + 10**6),
-    )
-    assert broken != data
-    path.write_bytes(broken)
+    _replace_entry(path, STRIP_OFFSETS, 4, strip_offset, 10**6, frame=0)
 
     with pytest.raises(RuntimeError, match="page 2 cannot be read"):
         MineruParser().parse_image(path, output_dir=tmp_path / "out")
